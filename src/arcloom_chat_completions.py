@@ -48,10 +48,13 @@ class ChatModel:
                 for entry in context.history
             ],
         }
+        if context.references:
+            payload["references"] = dict(context.references)
         body = {
             "model": self.name,
             "messages": [
                 {"role": "system", "content": ACTION_INSTRUCTIONS + "\n\n" + context.task.instructions},
+                *[asdict(message) for message in context.messages],
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
         }
