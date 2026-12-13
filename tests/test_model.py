@@ -13,6 +13,19 @@ SPEC = ToolSpec("track_order", "Look up a shipment", (Argument("order_id", str, 
 
 
 class ChatModelTests(unittest.TestCase):
+    def test_render_includes_output_limit_and_matches_wire_bytes(self):
+        context = Context(SHIP_TASK, (), (SPEC,), (Message("user", "旧消息"),),
+                          {"summary": "先前的结论"}, max_output_tokens=256)
+        model = ChatModel("https://example.test/v1", "demo", api_key="hidden-key")
+        expected = model.render_request(context)
+        self.assertNotIn("hidden-key", expected)
+        self.assertEqual(json.loads(expected)["max_tokens"], 256)
+        self.assertNotIn("max_tokens", json.loads(model.render_request(Context(SHIP_TASK, (), ()))))
+        fixture = {"choices": [{"message": {"content": '{"kind":"reply","text":"ok"}'}}]}
+        with patch("arcloom_chat_completions.urlopen", return_value=io.BytesIO(json.dumps(fixture).encode())) as sender:
+            model.decide(context)
+        self.assertEqual(sender.call_args.args[0].data, expected.encode("utf-8"))
+
     def test_previous_turns_keep_roles_and_references_are_data(self):
         previous = (Message("user", "draft"), Message("assistant", "revision"))
         context = Context(SHIP_TASK, (), (), previous, {"summary": "earlier text"})

@@ -21,7 +21,8 @@ class ChatModel:
         self.api_key = api_key
         self.timeout = timeout
 
-    def decide(self, context: Context) -> Decision:
+    def render_request(self, context: Context) -> str:
+        """Render the exact JSON request counted by policies and sent by decide."""
         payload = {
             "request": context.task.request,
             "tools": [
@@ -58,10 +59,17 @@ class ChatModel:
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
         }
+        if context.max_output_tokens is not None:
+            if type(context.max_output_tokens) is not int or context.max_output_tokens < 1:
+                raise ValueError("Expected a positive output limit")
+            body["max_tokens"] = context.max_output_tokens
+        return json.dumps(body)
+
+    def decide(self, context: Context) -> Decision:
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        request = Request(self.endpoint, data=json.dumps(body).encode("utf-8"), headers=headers)
+        request = Request(self.endpoint, data=self.render_request(context).encode("utf-8"), headers=headers)
         try:
             with urlopen(request, timeout=self.timeout) as response:
                 answer = json.load(response)
