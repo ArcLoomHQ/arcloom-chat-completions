@@ -15,7 +15,13 @@ Available tools and previous observations are in the task payload."""
 
 
 class ChatModel:
-    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 30) -> None:
+    def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 30, *,
+                 stream=False, json_mode=False, thinking=None) -> None:
+        if type(stream) is not bool or type(json_mode) is not bool or thinking not in (None, "enabled", "disabled"):
+            raise ValueError("Invalid response options")
+        self.stream = stream
+        self.json_mode = json_mode
+        self.thinking = thinking
         self.endpoint = base_url.rstrip("/") + "/chat/completions"
         self.name = model
         self.api_key = api_key
@@ -63,16 +69,27 @@ class ChatModel:
             if type(context.max_output_tokens) is not int or context.max_output_tokens < 1:
                 raise ValueError("Expected a positive output limit")
             body["max_tokens"] = context.max_output_tokens
+        if self.json_mode:
+            body["response_format"] = {"type": "json_object"}
+        if self.thinking:
+            body["thinking"] = {"type": self.thinking}
+        if self.stream:
+            body["stream"] = True
+            body["stream_options"] = {"include_usage": True}
         return json.dumps(body)
 
     def decide(self, context: Context) -> Decision:
+        return self.decide_stream(context, lambda text: None)
+
+    def decide_stream(self, context, on_delta):
+        """Emit private content fragments, then parse a single validated action."""
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
         request = Request(self.endpoint, data=self.render_request(context).encode("utf-8"), headers=headers)
         try:
             with urlopen(request, timeout=self.timeout) as response:
-                answer = json.load(response)
+                answer = read_stream(response, on_delta) if self.stream else json.load(response)
         except HTTPError as error:
             raise ModelFailure(f"http_{error.code}") from error
         except TimeoutError as error:
@@ -91,6 +108,33 @@ class ChatModel:
         if not isinstance(usage, dict):
             return Decision(action)
         return Decision(action, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+
+
+def read_stream(response, on_delta):
+    parts = []
+    usage = None
+    for line in response:
+        if not line.startswith(b"data:"):
+            continue
+        payload = line[5:].strip()
+        if payload == b"[DONE]":
+            return {"choices": [{"message": {"content": "".join(parts)}}], "usage": usage}
+        try:
+            frame = json.loads(payload)
+            if isinstance(frame.get("usage"), dict):
+                usage = frame["usage"]
+            choices = frame["choices"]
+            if not choices:
+                continue
+            text = choices[0]["delta"].get("content")
+            if text is not None and not isinstance(text, str):
+                raise ValueError()
+        except (KeyError, IndexError, TypeError, AttributeError, ValueError) as error:
+            raise ModelFailure("invalid_stream") from error
+        if text:
+            parts.append(text)
+            on_delta(text)
+    raise ModelFailure("incomplete_stream")
 
 
 def parse_action(output: dict) -> Action:

@@ -16,3 +16,7 @@ python -m unittest discover -s tests -v
 ```
 
 [ArcLoom 核心](https://github.com/ArcLoomHQ/arcloom)
+
+## 流式响应
+
+构造器可选 `stream=True`，通过 `decide_stream(context, on_delta)` 读取 Chat Completions 的单行 SSE 数据帧。回调只接收 content 片段，禁止直接执行。收到 [DONE] 后才解析完整 JSON 动作并读取用量，中途断开返回模型错误。`json_mode=True` 请求 JSON 对象，`thinking="disabled"` 仅给支持该字段的端点。默认配置保持原有请求格式。超时仍由 timeout 限制。
