@@ -1,0 +1,38 @@
+import io
+import json
+import unittest
+from unittest.mock import patch
+
+from arcloom import Harness
+from arcloom.contracts import Argument, Context, Decision, Task, ToolCall, ToolSpec
+from arcloom_chat_completions import ChatModel
+
+
+SHIP_TASK = Task("shipping", "Where is ORD-1001?")
+SPEC = ToolSpec("track_order", "Look up a shipment", (Argument("order_id", str, "Order ID"),))
+
+
+class ChatModelTests(unittest.TestCase):
+    def test_external_model_adapter_sends_tool_contract_and_parses_an_action(self):
+        response = {
+            "choices": [{"message": {"content": '{"kind":"tool","name":"track_order","arguments":{"order_id":"ORD-1001"}}'}}],
+            "usage": {"prompt_tokens": 23, "completion_tokens": 17},
+        }
+        with patch("arcloom_chat_completions.urlopen", return_value=io.BytesIO(json.dumps(response).encode())) as opener:
+            decision = ChatModel("https://example.test/v1", "a-model").decide(
+                Context(SHIP_TASK, (), (SPEC,)),
+            )
+        request = opener.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.test/v1/chat/completions")
+        payload = json.loads(json.loads(request.data)["messages"][1]["content"])
+        self.assertEqual(payload["tools"][0]["arguments"][0]["name"], "order_id")
+        self.assertEqual(decision, Decision(ToolCall("track_order", {"order_id": "ORD-1001"}), 23, 17))
+
+    def test_invalid_model_action_becomes_a_traced_failure(self):
+        response = {"choices": [{"message": {"content": "not JSON"}}]}
+        events = []
+        with patch("arcloom_chat_completions.urlopen", return_value=io.BytesIO(json.dumps(response).encode())):
+            result = Harness(ChatModel("https://example.test/v1", "a-model"), (), trace=events.append).run(SHIP_TASK)
+        self.assertEqual(result.status, "model_error")
+        self.assertEqual(events[-2].details["code"], "invalid_action")
+        self.assertEqual(events[-1].details["status"], "model_error")
