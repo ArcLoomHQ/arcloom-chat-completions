@@ -8,6 +8,8 @@ import math
 import io
 import select
 import ssl
+import socket
+from threading import BoundedSemaphore, Event, Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
@@ -15,7 +17,7 @@ from arcloom import current_control
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from arcloom.contracts import Action, Context, Decision, ModelFailure, Observation, Reply, ToolCall
+from arcloom.contracts import Action, Context, Decision, ModelFailure, Observation, Reply, ToolCall, ToolBatch, LinkedObservation
 
 ACTION_INSTRUCTIONS = """Return one JSON object and no other text.
 To call a tool, return {"kind":"tool","name":"tool_name","arguments":{}}.
@@ -75,7 +77,7 @@ class ChatModel:
                     "kind": "observation" if isinstance(entry, Observation) else "feedback",
                     **asdict(entry),
                 }
-                for entry in context.history
+                for entry in context.history if not (self.native and isinstance(entry, LinkedObservation))
             ],
         }
         references = dict(context.references)
@@ -113,6 +115,15 @@ class ChatModel:
             body["messages"][0]["content"] = context.task.instructions or "Use the available evidence to answer."
             if context.tools:
                 body["tools"] = [_native_spec(tool) for tool in context.tools]
+            for entry in context.history:
+                if not isinstance(entry, LinkedObservation):
+                    continue
+                fn = {"name":entry.requested_tool, "arguments":json.dumps(entry.arguments,ensure_ascii=False)}
+                call = {"type":"function","id":entry.call_id,"function":fn}
+                body["messages"].append({"role":"assistant","content":None,"tool_calls":[call]})
+                response = {"error":entry.failure.code} if entry.failure else entry.result
+                body["messages"].append({"role":"tool","tool_call_id":entry.call_id,
+                                         "content":json.dumps(response,ensure_ascii=False)})
         if self.json_mode:
             body["response_format"] = {"type": "json_object"}
         if self.thinking:
@@ -155,10 +166,16 @@ class ChatModel:
             message = choice["message"]
             calls = message.get("tool_calls")
             if self.native and calls:
-                if len(calls) != 1:
-                    raise ModelFailure("multiple_tool_calls")
-                fn = calls[0]["function"]
-                action = parse_action({"kind": "tool", "name": fn["name"], "arguments": json.loads(fn["arguments"])})
+                selected = []
+                for call in calls:
+                    fn = call["function"]
+                    piece = parse_action({"kind": "tool", "name": fn["name"],
+                                          "arguments": json.loads(fn["arguments"])})
+                    identifier = call.get("id")
+                    if identifier is not None and (not isinstance(identifier,str) or not identifier.strip()):
+                        raise ValueError("Invalid call ID")
+                    selected.append(ToolCall(piece.name, piece.arguments, identifier))
+                action = selected[0] if len(selected)==1 else ToolBatch(tuple(selected))
             elif self.native and not self.json_mode:
                 if not isinstance(message["content"], str) or not message["content"].strip():
                     raise ValueError()
@@ -181,15 +198,17 @@ class ChatModel:
 def read_stream(response, on_delta):
     parts = []
     usage = None
-    function_name, arguments, finish = "", [], None
+    pending, finish = {}, None
     for line in response:
         if not line.startswith(b"data:"):
             continue
         payload = line[5:].strip()
         if payload == b"[DONE]":
             message = {"content": "".join(parts)}
-            if function_name or arguments:
-                message["tool_calls"] = [{"function": {"name": function_name, "arguments": "".join(arguments)}}]
+            if pending:
+                if sorted(pending) != list(range(len(pending))):
+                    raise ModelFailure("invalid_stream")
+                message["tool_calls"] = [pending[index] for index in sorted(pending)]
             return {"choices": [{"message": message, "finish_reason": finish}], "usage": usage}
         try:
             frame = json.loads(payload)
@@ -204,15 +223,20 @@ def read_stream(response, on_delta):
             finish = choice.get("finish_reason") or finish
             delta = choice["delta"]
             for chunk in delta.get("tool_calls", []):
-                if chunk.get("index", 0) != 0:
-                    raise ModelFailure("multiple_tool_calls")
-                fn = chunk.get("function", {})
-                function_name += fn.get("name") or ""
-                args = fn.get("arguments")
-                if args is not None:
-                    if not isinstance(args, str):
-                        raise ValueError()
-                    arguments.append(args)
+                index = chunk.get("index",0)
+                if type(index) is not int or not 0 <= index < 64:
+                    raise ValueError("Invalid index")
+                item = pending.setdefault(index, {"function":{"name":"","arguments":""}})
+                if chunk.get("id") is not None:
+                    if item.get("id",chunk["id"]) != chunk["id"]:
+                        raise ValueError("Changed call ID")
+                    item["id"] = chunk["id"]
+                for key in ("name","arguments"):
+                    value = chunk.get("function",{}).get(key)
+                    if value is not None:
+                        if not isinstance(value,str):
+                            raise ValueError("Invalid fragment")
+                        item["function"][key] += value
             text = delta.get("content")
             if text is not None and not isinstance(text, str):
                 raise ValueError()
@@ -279,6 +303,78 @@ class _Reader(io.RawIOBase):
                 return count
 
 
+_resolvers = BoundedSemaphore(8)
+
+
+def _connect(conn, deadline, control, secure):
+    """Only resolve in the background. A cancelled lookup can never open a socket."""
+    resolved, answers, failures = Event(), [], []
+
+    def tick():
+        if control:
+            control.check()
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise ModelFailure("connect_timeout")
+        return min(0.05, remaining)
+
+    def resolve():
+        try:
+            answers.extend(socket.getaddrinfo(conn.host, conn.port, type=socket.SOCK_STREAM))
+        except OSError as error:
+            failures.append(error)
+        finally:
+            resolved.set()
+            _resolvers.release()
+
+    while not _resolvers.acquire(timeout=tick()):
+        pass
+    Thread(target=resolve, name="arcloom-resolve", daemon=True).start()
+    while not resolved.wait(tick()):
+        pass
+    if failures:
+        raise failures[0]
+    for family, kind, protocol, _, address in answers:
+        tick()
+        sock = socket.socket(family, kind, protocol)
+        try:
+            sock.setblocking(False)
+            try:
+                sock.connect(address)
+            except (BlockingIOError, InterruptedError):
+                while True:
+                    _, writable, failed = select.select([], [sock], [sock], tick())
+                    if writable or failed:
+                        break
+                if sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR):
+                    continue
+            if secure:
+                tls = ssl.create_default_context()
+                tls.set_alpn_protocols(["http/1.1"])
+                sock = tls.wrap_socket(sock, server_hostname=conn.host, do_handshake_on_connect=False)
+                while True:
+                    tick()
+                    try:
+                        sock.do_handshake()
+                        break
+                    except ssl.SSLWantReadError:
+                        select.select([sock], [], [], tick())
+                    except ssl.SSLWantWriteError:
+                        select.select([], [sock], [], tick())
+            tick()
+            sock.settimeout(max(0.001, deadline - monotonic()))
+            conn.sock = sock
+            return
+        except ssl.SSLError:
+            raise
+        except OSError as error:
+            failures.append(error)
+        finally:
+            if conn.sock is not sock:
+                sock.close()
+    raise OSError("No connection established")
+
+
 @contextmanager
 def _direct(request, model, control):
     """Opt-in direct transport. Poll the connected socket without following redirects."""
@@ -289,7 +385,7 @@ def _direct(request, model, control):
     timeout = control.remaining(model.timeout) if control else model.timeout
     conn = conn_type(url.hostname, url.port, timeout=timeout)
     try:
-        conn.connect()
+        _connect(conn, monotonic() + timeout, control, url.scheme == 'https')
         if control:
             control.check()
             conn.sock.settimeout(control.remaining(model.timeout))
