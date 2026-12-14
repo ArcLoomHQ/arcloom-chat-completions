@@ -2,7 +2,7 @@
 
 在 ArcLoom 动作和兼容 Chat Completions 的请求之间转换，支持普通响应和流式 JSON。
 
-**Python 3.9+** · [版本 0.1.3](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.4](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -37,6 +37,10 @@ demo True user
 ```
 
 ## 使用说明
+
+### 传输边界
+
+`interruptible=True` 使用直连传输，在连接建立后轮询取消信号，支持 first_timeout、idle_timeout 和总期限。此路径不使用系统 HTTP 代理，不跟随重定向。DNS、连接、发送和服务端计算仍需各自限制。`native=True` 支持一次单工具原生动作，参数片段在结束后统一解码，多工具响应明确拒绝。历史继续以结构化任务数据提供。cache_key 是可选的服务端请求参数，实际缓存命中以服务端记录为准。
 
 `ChatModel(base_url, model, api_key)` 将上下文发送给兼容 Chat Completions 的端点，解析消息正文中的 JSON 动作。测试使用固定 HTTP 响应，凭据由调用方提供。
 
