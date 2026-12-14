@@ -2,7 +2,7 @@
 
 在 ArcLoom 动作和兼容 Chat Completions 的请求之间转换，支持普通响应和流式 JSON。
 
-**Python 3.9+** · [版本 0.1.6](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
+**Python 3.9+** · [版本 0.1.7](pyproject.toml) · [源码](src/) · [ArcLoom 内核](https://github.com/ArcLoomHQ/arcloom) · [Apache-2.0](LICENSE)
 
 ## 安装
 
@@ -59,6 +59,8 @@ demo True user
 ### 流式响应
 
 构造器可选 `stream=True`，通过 `decide_stream(context, on_delta)` 读取 Chat Completions 的单行 SSE 数据帧。回调只接收 content 片段，禁止直接执行。收到 [DONE] 后才解析完整 JSON 动作并读取用量，中途断开返回模型错误。`json_mode=True` 请求 JSON 对象，`thinking="disabled"` 仅给支持该字段的端点。默认配置保持原有请求格式。超时仍由 timeout 限制。
+
+经服务端允许后可对直连模型显式设置 `interruptible=True, correlate=True`。每次物理请求新建随机 `X-Request-ID`，模型事件记录同一编号和 `connect_ms`、`first_byte_ms`、`transfer_ms`。首字节等待从本机发完请求算起，不能据此拆分供应商内部排队与推理耗时。缺少某段证据时省略。
 
 ## 测试与验证
 

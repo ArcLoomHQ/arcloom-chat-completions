@@ -13,7 +13,9 @@ from threading import BoundedSemaphore, Event, Thread
 from time import monotonic
 from urllib.parse import urlsplit
 
+from uuid import uuid4
 from arcloom import current_control
+from arcloom.control import record_transport
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -29,13 +31,16 @@ Available tools and previous observations are in the task payload."""
 class ChatModel:
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 30, *,
                  stream=False, json_mode=False, thinking=None, native=False, cache_key=None,
-                 interruptible=False, first_timeout=None, idle_timeout=None, images=False) -> None:
+                 interruptible=False, first_timeout=None, idle_timeout=None, images=False, correlate=False) -> None:
         for duration in (timeout, first_timeout, idle_timeout):
             if duration is not None and (type(duration) not in (float, int) or not math.isfinite(duration)
                                          or duration <= 0):
                 raise ValueError("Timeout must be positive")
         self.capabilities = frozenset({"chat", *(["image_input"] if images else []), *(["native_tools"] if native else []),
                                        *(["stream"] if stream else []), *(["json"] if json_mode else [])})
+        if type(correlate) is not bool or (correlate and not interruptible):
+            raise ValueError("Correlation requires direct, interruptible transport")
+        self.correlate = correlate
         self.images = images
         self.native = native
         self.cache_key = cache_key
@@ -275,6 +280,7 @@ class _Reader(io.RawIOBase):
         self.sock.setblocking(False)
         self.control = control
         self.idle_timeout = model.idle_timeout
+        self.first_at = None
         self.first = True
         self.until = monotonic() + model.first_timeout
 
@@ -298,6 +304,8 @@ class _Reader(io.RawIOBase):
             except ssl.SSLWantWriteError:
                 select.select([], [self.sock], [], min(0.05, left))
             else:
+                if self.first and count:
+                    self.first_at = monotonic()
                 self.first = False
                 self.until = monotonic() + self.idle_timeout
                 return count
@@ -384,12 +392,19 @@ def _direct(request, model, control):
     conn_type = HTTPSConnection if url.scheme == "https" else HTTPConnection
     timeout = control.remaining(model.timeout) if control else model.timeout
     conn = conn_type(url.hostname, url.port, timeout=timeout)
+    started = monotonic()
+    request_id = uuid4().hex if model.correlate else None
+    if request_id:
+        request.add_header("X-Request-ID", request_id)
+    connected = sent = reader = None
     try:
-        _connect(conn, monotonic() + timeout, control, url.scheme == 'https')
+        _connect(conn, started + timeout, control, url.scheme == 'https')
+        connected = monotonic()
         if control:
             control.check()
             conn.sock.settimeout(control.remaining(model.timeout))
         conn.request("POST", url.path or "/", body=request.data, headers=dict(request.header_items()))
+        sent = monotonic()
         reader = _Reader(conn.sock, model, control)
         with HTTPResponse(reader, method="POST") as response:
             response.begin()
@@ -398,3 +413,9 @@ def _direct(request, model, control):
             yield response
     finally:
         conn.close()
+        if request_id:
+            first = reader.first_at if reader is not None else None
+            record_transport(request_id,
+                             connect_ms=1000 * (connected - started) if connected else None,
+                             first_byte_ms=1000 * (first - sent) if first else None,
+                             transfer_ms=1000 * (monotonic() - first) if first else None)
