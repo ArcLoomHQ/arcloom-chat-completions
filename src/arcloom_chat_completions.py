@@ -27,13 +27,14 @@ Available tools and previous observations are in the task payload."""
 class ChatModel:
     def __init__(self, base_url: str, model: str, api_key: str = "", timeout: float = 30, *,
                  stream=False, json_mode=False, thinking=None, native=False, cache_key=None,
-                 interruptible=False, first_timeout=None, idle_timeout=None) -> None:
+                 interruptible=False, first_timeout=None, idle_timeout=None, images=False) -> None:
         for duration in (timeout, first_timeout, idle_timeout):
             if duration is not None and (type(duration) not in (float, int) or not math.isfinite(duration)
                                          or duration <= 0):
                 raise ValueError("Timeout must be positive")
-        self.capabilities = frozenset({"chat", *(["native_tools"] if native else []),
+        self.capabilities = frozenset({"chat", *(["image_input"] if images else []), *(["native_tools"] if native else []),
                                        *(["stream"] if stream else []), *(["json"] if json_mode else [])})
+        self.images = images
         self.native = native
         self.cache_key = cache_key
         self.interruptible = interruptible
@@ -77,8 +78,12 @@ class ChatModel:
                 for entry in context.history
             ],
         }
-        if context.references:
-            payload["references"] = dict(context.references)
+        references = dict(context.references)
+        media = references.pop("arcloom_images", ())
+        if media and (not self.images or not isinstance(media, (tuple, list)) or len(media) > 4):
+            raise ValueError("Unsupported image input")
+        if references:
+            payload["references"] = references
         body = {
             "model": self.name,
             "messages": [
@@ -91,6 +96,17 @@ class ChatModel:
             if type(context.max_output_tokens) is not int or context.max_output_tokens < 1:
                 raise ValueError("Expected a positive output limit")
             body["max_tokens"] = context.max_output_tokens
+        if media:
+            import base64
+            blocks = [{"type": "text", "text": body["messages"][-1]["content"]}]
+            for uri in media:
+                if (not isinstance(uri, str) or len(uri) > 4_000_000
+                        or not uri.startswith(("data:image/png;base64,", "data:image/jpeg;base64,"))):
+                    raise ValueError("Expected a bounded inline PNG or JPEG")
+                if not base64.b64decode(uri.split(",", 1)[1], validate=True):
+                    raise ValueError("Empty image")
+                blocks.append({"type": "image_url", "image_url": {"url": uri}})
+            body["messages"][-1]["content"] = blocks
         if self.cache_key:
             body["prompt_cache_key"] = self.cache_key
         if self.native:
@@ -154,7 +170,12 @@ class ChatModel:
         usage = answer.get("usage")
         if not isinstance(usage, dict):
             return Decision(action)
-        return Decision(action, usage.get("prompt_tokens"), usage.get("completion_tokens"))
+        details = usage.get("prompt_tokens_details")
+        cached = usage.get("prompt_cache_hit_tokens")
+        if cached is None and isinstance(details, dict):
+            cached = details.get("cached_tokens")
+        return Decision(action, usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                        cached if type(cached) is int and cached >= 0 else None)
 
 
 def read_stream(response, on_delta):

@@ -38,6 +38,10 @@ demo True user
 
 ## 使用说明
 
+### 计量与图像输入
+
+服务返回的命中数通过 `Decision.cached_input_tokens` 暴露，属于输入用量的子集。`images=True` 时支持从 Context.references 的 arcloom_images 传入已授权、有限大小的内嵌 PNG 或 JPEG 数据 URI，默认不启用。这里只验证协议封装，图像理解能力按远端模型另验。
+
 ### 传输边界
 
 `interruptible=True` 使用直连传输，在连接建立后轮询取消信号，支持 first_timeout、idle_timeout 和总期限。此路径不使用系统 HTTP 代理，不跟随重定向。DNS、连接、发送和服务端计算仍需各自限制。`native=True` 支持一次单工具原生动作，参数片段在结束后统一解码，多工具响应明确拒绝。历史继续以结构化任务数据提供。cache_key 是可选的服务端请求参数，实际缓存命中以服务端记录为准。
